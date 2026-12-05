@@ -1,0 +1,395 @@
+--- fir_fpga_original.v	2026-11-26 04:55:09.856612221 +0000
++++ fir_fpga.v	2026-11-26 10:25:16.557583830 +0000
+@@ -9,8 +9,23 @@
+ //      Booth encoder -> Wallace tree (taps) -> Wallace tree (sum of taps) -> RCA
+ //  with optional pipeline registers inside every block.
+ //
+-//  TOP MODULE : fir_fpga_top
+-//  Modules    : fa, booth_enc, wallace_tree, rca, mac_tap, fpff, fir_fpga_top
++//  TOP MODULES: fir_fpga_top      (original streaming FIR, now width-generic)
++//               ecg_denoise_top   (NEW: ECG noise removal, 3 cascaded stages)
++//  Modules    : fa, booth_enc, wallace_tree, rca, mac_tap, fpff, fir_fpga_top,
++//               fir_stage, baseline_removal, sample_tick, ecg_denoise_top
++//
++//  ECG NOISE REMOVAL (paper: Bakshi, Panigrahy, Das, iSES 2021)
++//    noisy ECG -> baseline_removal -> fir_stage (38-tap low-pass) -> fir_stage (17-tap
++//    Savitzky-Golay) -> denoised ECG.  Both FIR stages reuse the Booth / Wallace / RCA
++//    core below (fpff). Samples are 16-bit (4096 = 1 mV), coefficients Q2.14, 360 Hz.
++//
++//  CHANGES TO THE ORIGINAL CODE (everything else in the file is unchanged)
++//    [ECG CHANGE 1] fpff            : new port `en` gating the delay line (2 lines)
++//    [ECG CHANGE 2] fir_fpga_top    : K, M, W are parameters; ports follow them; en tied to 1
++//    [ECG CHANGE 3] new modules at the end of the file: fir_stage, baseline_removal,
++//                   sample_tick, ecg_denoise_top
++//    booth_enc, wallace_tree, rca, mac_tap and fa needed no change; they were already
++//    generic in M, W and the number of taps.
+ //
+ //  ---------------------------------------------------------------------------
+ //  HOW TO USE ON AN FPGA (Vivado / Quartus / any tool)
+@@ -297,6 +312,9 @@
+ // Full-parallel pipelined FIR filter core (FPFF)
+ //   K x [Booth -> Wallace] -> 2nd Wallace -> RCA.   Coefficients w are static.
+ //   `lat` = clock cycles from x_in to y (constant).
++//   [ECG CHANGE 1] new input `en`: the delay line shifts only when en = 1.
++//   Tie en to 1'b1 for the original one-sample-per-clock streaming behaviour; drive it
++//   with a sample strobe when samples arrive slower than the clock (ECG: 360 Hz).
+ // ----------------------------------------------------------------------------
+ module fpff #(
+     parameter K  = 16,
+@@ -308,6 +326,7 @@
+ ) (
+     input                clk,
+     input                rst,
++    input                en,      // [ECG CHANGE 1] delay-line shift enable
+     input  [M-1:0]       x_in,
+     input  [K*M-1:0]     w,
+     output [W-1:0]       y,
+@@ -348,7 +367,7 @@
+     always @(posedge clk) begin
+         if (rst) begin
+             for (j = 1; j < K; j = j + 1) xd[j] <= {M{1'b0}};
+-        end else begin
++        end else if (en) begin                       // [ECG CHANGE 1] was: } else begin
+             xd[1] <= x_in;
+             for (j = 2; j < K; j = j + 1) xd[j] <= xd[j-1];
+         end
+@@ -385,35 +404,41 @@
+ 
+     rca #(.W(W), .EVERY(RE)) u_rca (.clk(clk), .a(s2), .b(c2), .sum(y));
+ endmodule
+-
+ // ============================================================================
+-//  TOP MODULE FOR THE FPGA
++//  TOP MODULE FOR THE FPGA  (original streaming FIR filter)
+ //    - registered input, registered output (clean timing at the pins)
+ //    - fixed coefficients (parameter COEFFS)
+ //    - y_valid goes high when the first real result reaches y_out
++//
++//  [ECG CHANGE 2] K, M and W are now parameters and the port widths follow them.
++//  The defaults (K=16, M=8, W=20) give exactly the original 8-bit, 16-tap filter,
++//  so tb_fir_fpga.v still passes unchanged.
+ // ============================================================================
+ module fir_fpga_top #(
+-    // w(15) ... w(0), 8-bit two's complement, w(0) in bits [7:0]
+-    // default: symmetric low-pass  -2 -3 0 9 22 36 46 50 50 46 36 22 9 0 -3 -2
+-    parameter [127:0] COEFFS = 128'hFE_FD_00_09_16_24_2E_32_32_2E_24_16_09_00_FD_FE,
++    parameter K = 16,                          // number of taps
++    parameter M = 8,                           // input / coefficient width (even)
++    parameter W = 2*M + $clog2(K),             // output width
++    // w(K-1) ... w(0), M-bit two's complement, w(0) in the lowest M bits
++    // default (K=16, M=8): symmetric low-pass  -2 -3 0 9 22 36 46 50 50 46 36 22 9 0 -3 -2
++    parameter [K*M-1:0] COEFFS = 128'hFE_FD_00_09_16_24_2E_32_32_2E_24_16_09_00_FD_FE,
+     parameter PP = 1,
+     parameter WE = 2,
+     parameter RE = 5
+ ) (
+     input                    clk,
+     input                    rst,        // synchronous, active high
+-    input  signed [7:0]      x_in,       // input sample (two's complement)
+-    output reg signed [19:0] y_out,      // filtered output (two's complement)
++    input  signed [M-1:0]    x_in,       // input sample (two's complement)
++    output reg signed [W-1:0] y_out,     // filtered output (two's complement)
+     output reg               y_valid,    // 1 = y_out is a valid result
+     output [7:0]             latency     // total clock cycles x_in -> y_out
+ );
+-    wire [7:0]  core_lat;
+-    wire [19:0] y_core;
+-    reg  [7:0]  x_r;
+-    reg  [7:0]  vcnt;
++    wire [7:0]   core_lat;
++    wire [W-1:0] y_core;
++    reg  [M-1:0] x_r;
++    reg  [7:0]   vcnt;
+ 
+-    fpff #(.K(16), .M(8), .W(20), .PP(PP), .WE(WE), .RE(RE)) u_core (
+-        .clk(clk), .rst(rst), .x_in(x_r), .w(COEFFS), .y(y_core), .lat(core_lat)
++    fpff #(.K(K), .M(M), .W(W), .PP(PP), .WE(WE), .RE(RE)) u_core (
++        .clk(clk), .rst(rst), .en(1'b1), .x_in(x_r), .w(COEFFS), .y(y_core), .lat(core_lat)
+     );
+ 
+     wire [7:0] total_lat = core_lat + 8'd2;      // + input reg + output reg
+@@ -421,8 +446,8 @@
+ 
+     always @(posedge clk) begin
+         if (rst) begin
+-            x_r     <= 8'd0;
+-            y_out   <= 20'sd0;
++            x_r     <= {M{1'b0}};
++            y_out   <= {W{1'b0}};
+             vcnt    <= 8'd0;
+             y_valid <= 1'b0;
+         end else begin
+@@ -433,3 +458,273 @@
+         end
+     end
+ endmodule
++
++// ============================================================================
++//  [ECG CHANGE 3a]  fir_stage : one sample-rate FIR stage built on the fpff core
++//
++//  One input sample arrives with in_valid = 1 (at most once every `latency + 1`
++//  clocks). The pipelined Booth / Wallace / RCA core keeps running on every clock;
++//  only its delay line is gated, so it advances once per sample. After `latency`
++//  clocks out_valid pulses together with the result.
++//
++//  The core output has 2*M + log2(K) bits. It is rounded, shifted right by FRAC
++//  (coefficients are Qx.FRAC) and saturated back to M bits.
++//
++//  y[n] = sat( ( sum_k COEFFS(k) * x[n-k] + 2^(FRAC-1) ) >>> FRAC ),  x[negative] = 0
++// ============================================================================
++module fir_stage #(
++    parameter K    = 38,
++    parameter M    = 16,
++    parameter FRAC = 14,
++    parameter W    = 2*M + $clog2(K),
++    parameter [K*M-1:0] COEFFS = {K*M{1'b0}},
++    parameter PP = 1,
++    parameter WE = 2,
++    parameter RE = 5
++) (
++    input                     clk,
++    input                     rst,
++    input                     in_valid,      // 1 for one clock per sample
++    input  signed [M-1:0]     x_in,          // must be stable while in_valid = 1
++    output                    out_valid,     // 1 for one clock per result
++    output reg signed [M-1:0] y_out,
++    output [7:0]              latency        // clocks from the in_valid edge to out_valid
++);
++    wire [7:0]          core_lat;
++    wire signed [W-1:0] y_core;
++    reg  [M-1:0]        x_r;
++    reg  [63:0]         vp;                  // in_valid delayed through the pipeline
++
++    fpff #(.K(K), .M(M), .W(W), .PP(PP), .WE(WE), .RE(RE)) u_core (
++        .clk(clk), .rst(rst), .en(in_valid), .x_in(x_r), .w(COEFFS), .y(y_core), .lat(core_lat)
++    );
++
++    // hold the sample; the delay line shifts on the same edge (en = in_valid)
++    always @(posedge clk) begin
++        if (rst) x_r <= {M{1'b0}};
++        else if (in_valid) x_r <= x_in;
++    end
++
++    // valid marker follows the data through the core (core_lat is a constant, max 62)
++    always @(posedge clk) begin
++        if (rst) vp <= 64'd0;
++        else     vp <= {vp[62:0], in_valid};
++    end
++    wire [5:0] vi = core_lat[5:0] + 6'd1;
++    assign out_valid = vp[vi];
++    assign latency   = core_lat + 8'd1;
++
++    // round, shift, saturate
++    localparam signed [W-1:0] HALF = 1 << (FRAC - 1);
++    localparam signed [W-1:0] MAXV = (1 << (M - 1)) - 1;
++    localparam signed [W-1:0] MINV = -(1 << (M - 1));
++    wire signed [W-1:0] rnd = y_core + HALF;
++    wire signed [W-1:0] shf = rnd >>> FRAC;
++
++    always @(posedge clk) begin
++        if (rst) y_out <= {M{1'b0}};
++        else     y_out <= (shf > MAXV) ? MAXV[M-1:0] :
++                          (shf < MINV) ? MINV[M-1:0] : shf[M-1:0];
++    end
++endmodule
++
++// ============================================================================
++//  [ECG CHANGE 3b]  baseline_removal : stage 1
++//
++//  y[n] = x[n - N/2] - MA[n],   MA[n] = (1/N) * sum_{k=0..N-1} x[n-k],   N = 2^LOGN
++//
++//  The moving average is a running sum (S += x[n] - x[n-N]), so there is no
++//  multiplier and no division (just a rounded shift). The N/2 delay lines the
++//  signal up with the average, which has a group delay of about N/2 samples.
++//  N = 256 at 360 Hz gives a cut-off of about 0.7 Hz, below the 1 Hz baseline limit.
++//
++//  The sample memory is a small RAM (distributed RAM / SRL in an FPGA). It is cleared
++//  at configuration; after a reset the fill counter treats it as empty, so results
++//  after reset are exact. out_valid is in_valid delayed by one clock.
++// ============================================================================
++module baseline_removal #(
++    parameter M    = 16,
++    parameter LOGN = 8
++) (
++    input                     clk,
++    input                     rst,
++    input                     in_valid,
++    input  signed [M-1:0]     x_in,
++    output reg                out_valid,
++    output reg signed [M-1:0] y_out
++);
++    localparam N  = 1 << LOGN;
++    localparam SW = M + LOGN;                    // width of the running sum
++
++    reg signed [M-1:0]  mem [0:N-1];
++    reg [LOGN-1:0]      p;                       // write pointer: slot p holds x[n-N]
++    reg [LOGN:0]        cnt;                     // samples stored, saturates at N
++    reg signed [SW-1:0] s;                       // sum of the previous N samples
++
++    integer i;
++    initial for (i = 0; i < N; i = i + 1) mem[i] = {M{1'b0}};
++
++    wire                full   = cnt[LOGN];                    // cnt == N
++    wire                half_ok = full | cnt[LOGN-1];          // cnt >= N/2
++    wire [LOGN-1:0]     pm     = p + (N / 2);                  // slot of x[n - N/2]
++    wire signed [M-1:0] oldest = full    ? mem[p]  : {M{1'b0}};   // x[n-N]
++    wire signed [M-1:0] mid    = half_ok ? mem[pm] : {M{1'b0}};   // x[n-N/2]
++
++    wire signed [SW-1:0] s_new = s + x_in - oldest;
++    wire signed [SW-1:0] ma    = (s_new + (N / 2)) >>> LOGN;      // rounded average
++    wire signed [SW-1:0] diff  = mid - ma;
++
++    localparam signed [SW-1:0] MAXV = (1 << (M - 1)) - 1;
++    localparam signed [SW-1:0] MINV = -(1 << (M - 1));
++
++    always @(posedge clk) begin
++        out_valid <= 1'b0;
++        if (rst) begin
++            p     <= {LOGN{1'b0}};
++            cnt   <= {(LOGN+1){1'b0}};
++            s     <= {SW{1'b0}};
++            y_out <= {M{1'b0}};
++        end else if (in_valid) begin
++            mem[p] <= x_in;
++            p      <= p + 1'b1;
++            if (!full) cnt <= cnt + 1'b1;
++            s      <= s_new;
++            y_out  <= (diff > MAXV) ? MAXV[M-1:0] :
++                      (diff < MINV) ? MINV[M-1:0] : diff[M-1:0];
++            out_valid <= 1'b1;
++        end
++    end
++endmodule
++
++// ============================================================================
++//  [ECG CHANGE 3c]  sample_tick : one-clock strobe at the ECG sampling rate
++//  (100 MHz / 360 Hz -> one pulse every 277,777 clocks). Drive in_valid with it
++//  and present the new sample on ecg_in while tick is high.
++// ============================================================================
++module sample_tick #(
++    parameter CLK_HZ = 100_000_000,
++    parameter FS     = 360
++) (
++    input      clk,
++    input      rst,
++    output reg tick
++);
++    localparam DIV = CLK_HZ / FS;
++    reg [$clog2(DIV)-1:0] cnt;
++    always @(posedge clk) begin
++        if (rst) begin
++            cnt  <= 0;
++            tick <= 1'b0;
++        end else begin
++            tick <= (cnt == DIV - 1);
++            cnt  <= (cnt == DIV - 1) ? 0 : cnt + 1'b1;
++        end
++    end
++endmodule
++
++// ============================================================================
++//  [ECG CHANGE 3d]  ecg_denoise_top : complete ECG noise-removal chain
++//
++//   ecg_in -> baseline_removal -> fir_stage (38-tap low-pass) -> fir_stage (17-tap SG)
++//          -> ecg_out
++//
++//  Format: 16-bit signed samples (4096 counts = 1 mV), coefficients Q2.14, fs = 360 Hz.
++//  Total delay 154.5 samples (128 + 18.5 + 8), about 0.43 s.
++//  Samples must be at least `max(lpf_latency, sg_latency) + 2` clocks apart.
++//  bw_out / lpf_out are the intermediate signals, handy for plots and debugging.
++// ============================================================================
++module ecg_denoise_top #(
++    parameter PP = 1,
++    parameter WE = 2,
++    parameter RE = 5
++) (
++    input                 clk,
++    input                 rst,
++    input                 in_valid,          // one pulse per ECG sample
++    input  signed [15:0]  ecg_in,
++
++    output                out_valid,         // one pulse per denoised sample
++    output signed [15:0]  ecg_out,
++    output                bw_valid,
++    output signed [15:0]  bw_out,            // after stage 1 (baseline removed)
++    output                lpf_valid,
++    output signed [15:0]  lpf_out,           // after stage 2 (low-pass)
++    output [7:0]          lpf_latency,
++    output [7:0]          sg_latency
++);
++    localparam [38*16-1:0] LPF_COEFFS = {
++        16'hfebf,  // w(37) = -321
++        16'hfe35,  // w(36) = -459
++        16'h0018,  // w(35) = 24
++        16'hff97,  // w(34) = -105
++        16'h00cc,  // w(33) = 204
++        16'h00f9,  // w(32) = 249
++        16'h0161,  // w(31) = 353
++        16'h00f7,  // w(30) = 247
++        16'h003f,  // w(29) = 63
++        16'hff1a,  // w(28) = -230
++        16'hfe12,  // w(27) = -494
++        16'hfd7c,  // w(26) = -644
++        16'hfdd0,  // w(25) = -560
++        16'hff3a,  // w(24) = -198
++        16'h01b1,  // w(23) = 433
++        16'h04d6,  // w(22) = 1238
++        16'h0814,  // w(21) = 2068
++        16'h0abe,  // w(20) = 2750
++        16'h0c3f,  // w(19) = 3135
++        16'h0c3f,  // w(18) = 3135
++        16'h0abe,  // w(17) = 2750
++        16'h0814,  // w(16) = 2068
++        16'h04d6,  // w(15) = 1238
++        16'h01b1,  // w(14) = 433
++        16'hff3a,  // w(13) = -198
++        16'hfdd0,  // w(12) = -560
++        16'hfd7c,  // w(11) = -644
++        16'hfe12,  // w(10) = -494
++        16'hff1a,  // w(9) = -230
++        16'h003f,  // w(8) = 63
++        16'h00f7,  // w(7) = 247
++        16'h0161,  // w(6) = 353
++        16'h00f9,  // w(5) = 249
++        16'h00cc,  // w(4) = 204
++        16'hff97,  // w(3) = -105
++        16'h0018,  // w(2) = 24
++        16'hfe35,  // w(1) = -459
++        16'hfebf  // w(0) = -321
++    };
++
++    localparam [17*16-1:0] SG_COEFFS = {
++        16'h02f9,  // w(16) = 761
++        16'hfd07,  // w(15) = -761
++        16'hfc0a,  // w(14) = -1014
++        16'hfe37,  // w(13) = -457
++        16'h020f,  // w(12) = 527
++        16'h0653,  // w(11) = 1619
++        16'h0a0f,  // w(10) = 2575
++        16'h0c93,  // w(9) = 3219
++        16'h0d75,  // w(8) = 3445
++        16'h0c93,  // w(7) = 3219
++        16'h0a0f,  // w(6) = 2575
++        16'h0653,  // w(5) = 1619
++        16'h020f,  // w(4) = 527
++        16'hfe37,  // w(3) = -457
++        16'hfc0a,  // w(2) = -1014
++        16'hfd07,  // w(1) = -761
++        16'h02f9  // w(0) = 761
++    };
++
++    baseline_removal #(.M(16), .LOGN(8)) u_baseline (
++        .clk(clk), .rst(rst), .in_valid(in_valid), .x_in(ecg_in),
++        .out_valid(bw_valid), .y_out(bw_out)
++    );
++
++    fir_stage #(.K(38), .M(16), .FRAC(14), .COEFFS(LPF_COEFFS), .PP(PP), .WE(WE), .RE(RE)) u_lpf (
++        .clk(clk), .rst(rst), .in_valid(bw_valid), .x_in(bw_out),
++        .out_valid(lpf_valid), .y_out(lpf_out), .latency(lpf_latency)
++    );
++
++    fir_stage #(.K(17), .M(16), .FRAC(14), .COEFFS(SG_COEFFS), .PP(PP), .WE(WE), .RE(RE)) u_sg (
++        .clk(clk), .rst(rst), .in_valid(lpf_valid), .x_in(lpf_out),
++        .out_valid(out_valid), .y_out(ecg_out), .latency(sg_latency)
++    );
++endmodule
